@@ -1848,6 +1848,8 @@ menu @DCCore {
   .$dccore.mi(fetch) Fetch the changed lists:dccore fetch
   .$dccore.mi(ask) Ask a bot for its list...:dccore.ask fetch Ask which bot for its list
   .$dccore.mi(purge) Purge every held list...:if ($input(Forget every held bot list? Each rebuilds on its own - a changed advert or your next fetch - with its channel resolved fresh. Nothing of yours is touched.,yq,DCCore)) { dccore.send purgealllists confirm }
+  .$dccore.mi(lists) Search index size:dccore.send searchindex
+  .$dccore.mi(rebuild) Shrink the search index...:if ($input(Shrink the search index now? It is built again in the background and can take minutes - the filter keeps working.,yq,DCCore)) { dccore.send searchindex shrink }
   $dccore.mi(library) Library
   .$dccore.mi(search) Find duplicate filenames:dccore.send verify
   .$dccore.mi(rebuild) Rebuild the list...:dccore.confirm update Rebuild the list? It walks the whole library and can take minutes.

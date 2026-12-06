@@ -261,6 +261,7 @@ prefix.
 | `lists` | the bots' lists we hold, whether each has changed since we took our copy, how big and how old |
 | `fetch [<bot>]` | ask every held bot whose list has changed (up to 10 at a time, skipping offline ones), or one bot whatever its freshness |
 | `purgealllists confirm` | forget EVERY held bot list, online or not - each rebuilds on its own (a changed advert, or a fresh fetch) with its channel resolved clean. Recommended once after upgrading from before v1.16, since an older list's channel can be stuck wrong (#1260) |
+| `searchindex [shrink]` | the List Browser's search index (`data/list_index.db`): how big it is on disk and how much of it is free space. SQLite never shrinks a file by itself, so forgetting lists or refetching them leaves the space behind; the bot shrinks it on its own, in the background, once a quarter of it (and at least 0.5 GB) is free. `shrink` does it now: the index is built again into a new file from the rows it holds, while the filter keeps answering. It needs the new file's size free on the disk plus 2 GB, says so if there is not, and stops if the disk runs low. In a read-only session only the report |
 | `downloads on [<rows>]` / `downloads off` | the mIRC Downloads window opened (with how many finished and failed rows it wants, 1-15) or closed; the bot sends its `DLBEGIN` snapshots only in between (#1022) |
 | `dlcancel <id> [<id> ...]` / `dlcancel all` | let downloads go that have not started (waiting, asked, queued there); never a transfer under way or a finished one. Each id is judged on its own; `all` is every request that has not started (#1217) |
 | `dlqueue` | every request that has not started, for the mIRC Download queues window (`DQBEGIN` snapshot), or as text with the ids for a console that cannot draw it (#1217) |
@@ -756,8 +757,9 @@ pair widget 1.0 readonly
 in with such a token may run `status`, `queue`, `slots`, `packing`, `library`,
 `bans`, `uptime`, `version`, `lists`, `dlqueue`, `downloads`, `hello`,
 `consolecaps`, `help` and `quit`. It may also run `consolefeed` and
-`checkupdates` with no argument, which report the setting, and `unpair` of
-its own name. It gets the feed like any other session. Everything else does
+`checkupdates` with no argument, which report the setting, `searchindex`
+with no argument, which reports the search index's size (`shrink` is
+refused), and `unpair` of its own name. It gets the feed like any other session. Everything else does
 not run: a ban, the queue commands, `fetch`, `chat`, `rehash`, `update`,
 `shutdown`, the settings window's commands. Each is answered
 `DCCORE LOCKED <command> <sentence>`, or the sentence on a plain session.

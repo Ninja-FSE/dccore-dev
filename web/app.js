@@ -282,6 +282,9 @@
     verifyRunBtn:         document.getElementById("verify-run-btn"),
     verifyStatus:         document.getElementById("verify-status"),
     verifyResults:        document.getElementById("verify-results"),
+    searchIndexRunBtn:    document.getElementById("search-index-run-btn"),
+    searchIndexSize:      document.getElementById("search-index-size"),
+    searchIndexStatus:    document.getElementById("search-index-status"),
     stopBotRunBtn:        document.getElementById("stop-bot-run-btn"),
     stopBotStatus:        document.getElementById("stop-bot-status"),
     settingsRail:         document.getElementById("settings-rail"),
@@ -389,6 +392,7 @@
     if (name === "live") { loadLive(); loadQueue(); }
     if (name === "stats") { loadStats(); loadRecord(); }
     if (name === "tools") { loadUpdateListSchedule(); }
+    if (name === "tools") { loadSearchIndex(); }
     // Loaded here rather than in the badge's own handler, so every way into
     // this view draws it - the badge is the usual one, not the only one.
     if (name === "notices") { loadNotices(true); }
@@ -4532,6 +4536,118 @@
         el.verifyRunBtn.disabled = false;
       });
   });
+
+  // Shrink the search index: its size and free space on opening Tools, a
+  // shrink on request, followed by polling until it has ended. The server
+  // gives a result code and numbers (list_index.space_figures()); the words
+  // are said here, in the page's language.
+  var searchIndex = { pollTimer: null };
+
+  function indexSizeText(bytes) {
+    var n = Number(bytes) || 0;
+    if (n >= 1073741824) { return (n / 1073741824).toFixed(1) + " GB"; }
+    return Math.max(0, Math.round(n / 1048576)) + " MB";
+  }
+
+  function describeLastShrink(last) {
+    if (!last) { return { text: "", error: false }; }
+    var when = last.at ? new Date(last.at * 1000).toLocaleString() : "";
+    switch (last.result) {
+      case "shrunk":
+        return { text: t("tools.searchIndexShrunk").replace("{before}", indexSizeText(last.before))
+          .replace("{after}", indexSizeText(last.after)).replace("{when}", when), error: false };
+      case "no_disk":
+        return { text: t("tools.searchIndexNoDisk").replace("{needed}", indexSizeText(last.needed))
+          .replace("{free}", indexSizeText(last.disk_free)), error: true };
+      case "disk_ran_out":
+        return { text: t("tools.searchIndexDiskRanOut").replace("{floor}", indexSizeText(last.floor)), error: true };
+      case "written_meanwhile":
+        return { text: t("tools.searchIndexWrittenMeanwhile"), error: true };
+      case "filling":
+        return { text: t("tools.searchIndexFilling"), error: true };
+      case "open_elsewhere":
+        return { text: t("tools.searchIndexOpenElsewhere"), error: true };
+      case "unavailable":
+        return { text: t("tools.searchIndexUnavailable"), error: true };
+      default:
+        return { text: t("tools.searchIndexFailed").replace("{error}", last.error || "?"), error: true };
+    }
+  }
+
+  function showSearchIndex(payload) {
+    if (!el.searchIndexSize) { return; }
+    if (!payload.available) {
+      el.searchIndexSize.textContent = t("tools.searchIndexUnavailable");
+    } else {
+      el.searchIndexSize.textContent = t("tools.searchIndexSize")
+        .replace("{size}", indexSizeText(payload.size))
+        .replace("{free}", indexSizeText(payload.free))
+        .replace("{share}", Math.round((payload.free_share || 0) * 100));
+    }
+    if (payload.shrinking) {
+      el.searchIndexStatus.textContent = t("tools.searchIndexShrinking");
+      el.searchIndexStatus.classList.remove("is-error");
+      el.searchIndexRunBtn.disabled = true;
+      return;
+    }
+    var last = describeLastShrink(payload.last);
+    el.searchIndexStatus.textContent = last.text;
+    el.searchIndexStatus.classList.toggle("is-error", last.error);
+    el.searchIndexRunBtn.disabled = !payload.available;
+  }
+
+  function stopSearchIndexPolling() {
+    clearInterval(searchIndex.pollTimer);
+    searchIndex.pollTimer = null;
+  }
+
+  // Only while Tools is on screen (#1142): leaving it stops the poll, and
+  // coming back asks again on the way in (activateView).
+  function searchIndexTick() {
+    if (state.active !== "tools" || document.hidden) { stopSearchIndexPolling(); return; }
+    loadSearchIndex();
+  }
+
+  function loadSearchIndex() {
+    if (!el.searchIndexSize) { return; }
+    fetchJson("/api/tools/search-index").then(function (payload) {
+      showSearchIndex(payload);
+      if (payload.shrinking && !searchIndex.pollTimer) {
+        searchIndex.pollTimer = setInterval(searchIndexTick, 2000);
+      } else if (!payload.shrinking) {
+        stopSearchIndexPolling();
+      }
+    }).catch(function (err) {
+      stopSearchIndexPolling();
+      el.searchIndexSize.textContent = "";
+      el.searchIndexStatus.textContent = t("tools.searchIndexFailed").replace("{error}", err.message);
+      el.searchIndexStatus.classList.add("is-error");
+      el.searchIndexRunBtn.disabled = false;
+    });
+  }
+
+  if (el.searchIndexRunBtn) {
+    el.searchIndexRunBtn.addEventListener("click", function () {
+      el.searchIndexRunBtn.disabled = true;
+      el.searchIndexStatus.classList.remove("is-error");
+      el.searchIndexStatus.textContent = t("tools.searchIndexShrinking");
+      postJson("/api/tools/search-index/shrink", {}).then(function (res) {
+        // 409 is one already running: followed the same way.
+        if (!res.ok && res.status !== 409) {
+          el.searchIndexStatus.textContent = t("tools.searchIndexFailed").replace(
+            "{error}", (res.data && res.data.error) || ("HTTP " + res.status));
+          el.searchIndexStatus.classList.add("is-error");
+          el.searchIndexRunBtn.disabled = false;
+          return;
+        }
+        loadSearchIndex();
+      }).catch(function (err) {
+        el.searchIndexStatus.textContent = t("tools.searchIndexFailed").replace("{error}", err.message);
+        el.searchIndexStatus.classList.add("is-error");
+        el.searchIndexRunBtn.disabled = false;
+      });
+    });
+  }
 
   // Stop the bot (#1065): the same stop as Ctrl-C in its window.
   el.stopBotRunBtn.addEventListener("click", function () {

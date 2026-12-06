@@ -83,6 +83,11 @@ _read_lock = getattr(runtime, "list_index_read_lock", None)
 if _read_lock is None:  # pragma: no cover - runtime always defines it
     _read_lock = threading.Lock()
 
+# One compaction at a time - see compact().
+_compact_lock = getattr(runtime, "list_index_compact_lock", None)
+if _compact_lock is None:  # pragma: no cover - runtime always defines it
+    _compact_lock = threading.Lock()
+
 INDEX_FILE = getattr(config, "LIST_INDEX_FILE",
                      os.path.join("data", "list_index.db"))
 
@@ -167,6 +172,22 @@ _rebuild_pending = False
 # still ends, and would take the count below 0.
 _backfills_running = globals().get("_backfills_running", 0)
 
+# How many times a writer has had the index in hand, counted under _conn_lock:
+# a list indexed or dropped, and every (re)open, which a repair and a schema
+# rebuild go through. compact() copies the file without that lock and keeps
+# the copy only when this did not move meanwhile - otherwise the copy is
+# missing whatever was written and is thrown away. Kept across a reload, like
+# the count above, so a compaction running then is still judged rightly.
+_writes = globals().get("_writes", 0)
+# When compaction may next be tried (time.time()), and the thread running
+# one, if any. Both kept across a reload for the same reason.
+_next_compact_at = globals().get("_next_compact_at", 0.0)
+_compact_thread = globals().get("_compact_thread", None)
+# How the last shrink that did something ended, for the dashboard's Tools
+# card: {"result", "at", ...figures}, or None before the first. A code and
+# numbers, not a sentence: the page says it in the operator's language.
+_last_shrink = globals().get("_last_shrink", None)
+
 
 def _index_path():
     """The configured path, resolved fresh each call.
@@ -234,12 +255,15 @@ def _connect():
     never deleted - the operator may want to look at it) and a fresh one is
     started in its place.
     """
-    global _connection, _connection_path, _rebuild_pending
+    global _connection, _connection_path, _rebuild_pending, _writes
 
     path = _index_path()
     if _connection is not None and _connection_path == path:
         return _connection
 
+    # A (re)open may repair or rebuild the file: a compaction copying it now
+    # must not put its copy back over the result.
+    _writes += 1
     _close_locked()
     try:
         parent = os.path.dirname(os.path.abspath(path))
@@ -749,6 +773,7 @@ def index_bot_list(bot, rows):
     # BOTH copies in the index. The stale one answered searches beside the new
     # one, indexed_bots() reported a single bot, and nothing could ever free
     # it: at the sizes this project measures, ~80MB per orphan.
+    global _writes
     name = str(bot or "").strip().lower()
     if not name:
         return 0
@@ -758,6 +783,7 @@ def index_bot_list(bot, rows):
         conn = _connect()
         if conn is None:
             return 0
+        _writes += 1
         try:
             # A SEARCH NEVER SEES THE GAP between the delete and the insert:
             # it would read a list emptied and not yet refilled, and report
@@ -804,6 +830,7 @@ def index_bot_list(bot, rows):
                  for folder, folder_id in folder_ids.items()))
             conn.commit()
             _checkpoint_locked(conn)
+            _compact_if_due_locked(conn)
             # Counted as they went in, not len(rows): `rows` may be a stream
             # with no length (#1134), and for a list the two are the same.
             return indexed[0]
@@ -865,6 +892,7 @@ def _counted_values(name, rows, indexed, folder_ids, next_id):
 
 def drop_bot(bot):
     """Forget one bot's list. Called when its fetched list is deleted."""
+    global _writes
     name = str(bot or "").strip().lower()
     if not name:
         return False
@@ -872,6 +900,7 @@ def drop_bot(bot):
         conn = _connect()
         if conn is None:
             return False
+        _writes += 1
         try:
             _delete_rows_of(conn, name)
             # Its folders too (#1135): forget_bot() and a purge come through
@@ -879,6 +908,7 @@ def drop_bot(bot):
             conn.execute("DELETE FROM folders WHERE bot = ?", (name,))
             conn.commit()
             _checkpoint_locked(conn)
+            _compact_if_due_locked(conn)
             return True
         except Exception as err:
             print(f"[LIST-INDEX] Could not drop {name} from the index: {err}")
@@ -899,6 +929,7 @@ def drop_every_list_of(nick):
     never dropped with "somebot": it is neither the bare nick nor "somebot/"
     and more.
     """
+    global _writes
     name = str(nick or "").strip().lower()
     if not name:
         return False
@@ -907,6 +938,7 @@ def drop_every_list_of(nick):
         conn = _connect()
         if conn is None:
             return False
+        _writes += 1
         try:
             # The same scan as drop_bot()'s `bot = ?`, which FTS5 answers by
             # reading every row: once here, instead of once per marker.
@@ -916,6 +948,7 @@ def drop_every_list_of(nick):
                              (name, len(prefix), prefix))
             conn.commit()
             _checkpoint_locked(conn)
+            _compact_if_due_locked(conn)
             return True
         except Exception as err:
             try:
@@ -965,6 +998,375 @@ def _checkpoint_locked(conn):
         print(f"[LIST-INDEX] Could not checkpoint the index after a write "
               f"({err}); the .db-wal file may stay larger than it needs to "
               f"be until the next one succeeds.")
+
+
+# GIVING THE FREE SPACE BACK.
+#
+# SQLite never shrinks a file by itself: a page a DELETE frees goes on the
+# file's free list and is reused by later writes, but the file stays as large
+# as it ever was. This index is rewritten all the time - every refetch
+# deletes a list and inserts it again, and FTS5's merges write new segments
+# and free the old ones - so it only ever grew. A live bot's index measured
+# 26.7 GB with 67% of it free pages: about 18 GB of disk holding nothing.
+#
+# compact() builds the index again in a fresh file from the rows it holds
+# (see _copy_into() for why the rows and not the pages) and puts that in
+# place of the old one. Not a VACUUM: that keeps FTS5's dead segments, builds
+# the new file in a temporary one AND writes all of it through the WAL -
+# twice the index's size in free disk - and holds the write lock throughout.
+# The build needs at most the live size once and only reads the old file:
+# the filter bar answers from its own connection all along, and a list
+# fetched meanwhile is written as usual - the new file is then missing it, so
+# it is thrown away and tried again later.
+#
+# It runs on its own thread, started by a write that leaves enough free space
+# behind it and by the startup backfill finishing, never more often than
+# COMPACT_RETRY_SECONDS.
+
+# Compact when at least this share of the file is free pages...
+COMPACT_MIN_FREE_FRACTION = 0.25
+# ...and they come to at least this much: shrinking a small index gains
+# nothing worth a copy of it.
+COMPACT_MIN_FREE_BYTES = 512 * 1024 * 1024
+# Disk left free while the copy exists, on top of the copy itself: the bot
+# keeps writing lists, logs and transfers to the same disk meanwhile.
+COMPACT_DISK_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+# What the new file is expected to take per row, generously: measured at
+# about 270 bytes on invented names, and a real list's longer names and
+# folders cost more. The estimate is this per row or the old file's live
+# pages, whichever is less - the live pages alone over-ask badly when most of
+# them are FTS5's dead rows (8.2 GB for 0 rows, measured).
+COMPACT_BYTES_PER_ROW = 2048
+# And while the new file is built: the build stops, and the old file stays,
+# once the disk has less than this left - whatever the estimate said.
+COMPACT_DISK_FLOOR_BYTES = 1024 * 1024 * 1024
+# How soon after an attempt the next may start: after a copy thrown away
+# because a list was written meanwhile, or one that failed.
+COMPACT_RETRY_SECONDS = 60 * 60
+# And after one that could not start for want of disk: that rarely changes
+# within the hour, and saying so every hour would only fill the log.
+COMPACT_NO_DISK_RETRY_SECONDS = 24 * 60 * 60
+
+
+def _space_figures(conn):
+    """(page_size, page_count, freelist_count) of the open index."""
+    return tuple(conn.execute(f"PRAGMA {name}").fetchone()[0]
+                 for name in ("page_size", "page_count", "freelist_count"))
+
+
+def worth_compacting(page_size, page_count, freelist_count):
+    """Whether this much free space is worth a compaction."""
+    if page_count <= 0:
+        return False
+    return (freelist_count * page_size >= COMPACT_MIN_FREE_BYTES
+            and freelist_count / page_count >= COMPACT_MIN_FREE_FRACTION)
+
+
+def _free_disk_bytes(folder):
+    """Free bytes on the disk holding `folder`. A seam the tests replace."""
+    import shutil
+    return shutil.disk_usage(folder).free
+
+
+def _copy_into(path, target):
+    """Build a fresh index at `target` from the rows of the one at `path`.
+
+    The rows are inserted again, not the pages copied (VACUUM INTO). A copy
+    of the pages keeps FTS5's index as it is, and that is where the waste
+    is: a deleted row only adds a tombstone to it, and the segments holding
+    the row and its tombstone are rewritten only when merges reach them. A
+    live bot whose every list had been forgotten held 0 rows in 8.2 GB of
+    live pages, every one of which a page copy would have kept. Built again,
+    it is the size of what it holds - measured on 1.6M rows, 0.8% free pages
+    and 8 s.
+
+    On connections of its own, opened and closed here: the writer's is
+    behind _conn_lock and the readers' behind _read_lock, and this takes
+    minutes on a large index. Reading the old file is one snapshot, in one
+    transaction, so neither has to wait for it. No journal on the new file:
+    until it is put in place it is a scratch file, and one half-written by a
+    crash is removed by the next attempt. A seam the tests wrap to write
+    mid-copy.
+    """
+    folder = os.path.dirname(os.path.abspath(target)) or "."
+
+    def disk_running_out():
+        # Non-zero stops the statement, which then raises "interrupted".
+        return 1 if _free_disk_bytes(folder) < COMPACT_DISK_FLOOR_BYTES else 0
+
+    conn = _open(target)
+    try:
+        conn.set_progress_handler(disk_running_out, 10000)
+        conn.execute("PRAGMA journal_mode = OFF")
+        conn.execute("PRAGMA synchronous = OFF")
+        conn.execute("ATTACH DATABASE ? AS old", (path,))
+        conn.execute("BEGIN")
+        conn.execute(
+            "INSERT INTO main.entries (rowid, bot, filename, folder, size, original) "
+            "SELECT rowid, bot, filename, folder, size, original FROM old.entries")
+        conn.execute("INSERT INTO main.folders (id, bot, folder) "
+                     "SELECT id, bot, folder FROM old.folders")
+        conn.commit()
+        conn.execute("DETACH DATABASE old")
+    finally:
+        conn.close()
+
+
+def _row_count(path):
+    """How many rows the index at `path` holds, on a connection of its own:
+    a count of FTS5's content table, which reads its rows and not the
+    index."""
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute("SELECT count(*) FROM entries_content").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _gb(n):
+    return f"{n / 2**30:.1f} GB"
+
+
+def _compact_if_due_locked(conn):
+    """Start compact() on a thread of its own when the index is worth it.
+
+    Caller holds _conn_lock, as after a write: two PRAGMAs on the open
+    connection decide it, and the thread is what pays for the copy. Returns
+    the thread, or None when none was started. Never raises: a write that
+    succeeded is not failed over its housekeeping.
+    """
+    global _compact_thread
+    if time.time() < _next_compact_at or _compact_lock.locked():
+        return None
+    try:
+        if not worth_compacting(*_space_figures(conn)):
+            return None
+        thread = threading.Thread(target=compact, name="list-index-compact",
+                                  daemon=True)
+        thread.start()
+    except Exception as err:
+        print(f"[LIST-INDEX] Could not start shrinking the search index ({err}).")
+        return None
+    _compact_thread = thread
+    return thread
+
+
+def compact_if_due():
+    """_compact_if_due_locked() for a caller holding no lock: the startup
+    backfill finishing, which is when a file grown before this existed is
+    first looked at."""
+    with _conn_lock:
+        conn = _connect()
+        if conn is None:
+            return None
+        return _compact_if_due_locked(conn)
+
+
+def shrinking():
+    """Whether a shrink is running - or has been started and not yet begun."""
+    thread = _compact_thread
+    return _compact_lock.locked() or (thread is not None and thread.is_alive())
+
+
+def space_figures():
+    """The index's size and free space, for the console's `searchindex` and
+    the dashboard's Tools card. Read on the dashboard's read connection, so a
+    list being indexed does not hold it up.
+
+    {"available": False, ...} when there is no index to read; otherwise its
+    bytes on disk (the WAL included), the free bytes and their share, whether
+    it is shrinking now or due to on its own, the thresholds, and how the
+    last shrink ended (see _last_shrink).
+    """
+    figures = {"available": False, "shrinking": shrinking(), "last": _last_shrink,
+               "threshold_share": COMPACT_MIN_FREE_FRACTION,
+               "threshold_bytes": COMPACT_MIN_FREE_BYTES}
+    if not _open_reader():
+        return figures
+    with _read_lock:
+        conn = _reader()
+        if conn is None:
+            return figures
+        page_size, page_count, freelist = _space_figures(conn)
+    path = _index_path()
+    try:
+        on_disk = sum(os.path.getsize(path + s) for s in ("", "-wal")
+                      if os.path.exists(path + s))
+    except OSError:
+        on_disk = page_count * page_size
+    figures.update(available=True, size=on_disk, free=freelist * page_size,
+                   free_share=freelist / page_count if page_count else 0.0,
+                   due=worth_compacting(page_size, page_count, freelist))
+    return figures
+
+
+def space_report():
+    """space_figures() as one line, for the console's `searchindex`."""
+    f = space_figures()
+    if not f["available"]:
+        return "There is no search index to report on (it cannot be opened)."
+    if f["shrinking"]:
+        state = "It is being shrunk right now."
+    elif f["due"]:
+        state = "It is due to shrink on its own after the next list is indexed."
+    else:
+        state = (f"It shrinks on its own once {COMPACT_MIN_FREE_FRACTION:.0%} "
+                 f"of it, and at least {_gb(COMPACT_MIN_FREE_BYTES)}, is free.")
+    return (f"Search index: {_gb(f['size'])} on disk, of which {_gb(f['free'])} "
+            f"({f['free_share']:.0%}) is free space. {state} "
+            f"'searchindex shrink' does it now.")
+
+
+def shrink_in_background(log=print):
+    """Start a shrink now, on its own thread, whatever the thresholds say -
+    the dashboard's Tools card. False when one is already running."""
+    global _compact_thread
+    if shrinking():
+        return False
+    thread = threading.Thread(target=compact, kwargs={"log": log, "force": True},
+                              name="list-index-compact", daemon=True)
+    _compact_thread = thread
+    thread.start()
+    return True
+
+
+def _record(result, **figures):
+    """Keep how a shrink ended, for space_figures()."""
+    global _last_shrink
+    _last_shrink = dict(figures, result=result, at=time.time())
+
+
+def compact(log=print, force=False):
+    """Shrink the index to its live pages. Returns the bytes given back, or
+    0 when it did not (not worth it, no room, a write meanwhile, a failure).
+
+    `force` skips the "worth it" test, not the disk test. Safe beside every
+    other caller here: see the paragraph above COMPACT_MIN_FREE_FRACTION.
+    """
+    global _next_compact_at
+    if not _compact_lock.acquire(blocking=False):
+        if force:
+            log("[LIST-INDEX] The search index is already being shrunk; its "
+                "end is said when it comes.")
+        return 0
+    try:
+        _next_compact_at = time.time() + COMPACT_RETRY_SECONDS
+        return _compact(log, force)
+    except Exception as err:
+        _record("failed", error=str(err))
+        log(f"[LIST-INDEX] Could not shrink the search index ({err}); the "
+            f"file keeps its size, and it is tried again later.")
+        return 0
+    finally:
+        _compact_lock.release()
+
+
+def _compact(log, force):
+    global _next_compact_at
+    # A backfill fills the index list by list, each a write: a copy taken
+    # meanwhile would be thrown away. The one at startup asks again when done.
+    if _backfills_running > 0 or index_filling():
+        if force:
+            _record("filling")
+            log("[LIST-INDEX] The search index is being filled with the held "
+                "lists right now; shrink it when that is done.")
+        return 0
+    with _conn_lock:
+        conn = _connect()
+        if conn is None:
+            if force:
+                _record("unavailable")
+                log("[LIST-INDEX] The search index cannot be opened, so there "
+                    "is nothing to shrink.")
+            return 0
+        path = _connection_path
+        page_size, page_count, freelist = _space_figures(conn)
+        writes_before = _writes
+    if not force and not worth_compacting(page_size, page_count, freelist):
+        return 0
+
+    target = path + ".compact"
+    # A copy a killed process left behind holds disk and nothing else.
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        _remove_quietly(target + suffix)
+    size_before = os.path.getsize(path)
+    live = (page_count - freelist) * page_size
+    needed = min(live, _row_count(path) * COMPACT_BYTES_PER_ROW)
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    free = _free_disk_bytes(folder)
+    if free < needed + COMPACT_DISK_RESERVE_BYTES:
+        _next_compact_at = time.time() + COMPACT_NO_DISK_RETRY_SECONDS
+        _record("no_disk", needed=needed + COMPACT_DISK_RESERVE_BYTES, disk_free=free)
+        log(f"[LIST-INDEX] The search index is {_gb(size_before)}, of which "
+            f"{_gb(freelist * page_size)} is free space it could give back, "
+            f"but shrinking it needs {_gb(needed + COMPACT_DISK_RESERVE_BYTES)} "
+            f"free on its disk and there is {_gb(free)}. Tried again in a "
+            f"day; free some disk to let it run.")
+        return 0
+
+    log(f"[LIST-INDEX] Shrinking the search index in the background: "
+        f"{_gb(freelist * page_size)} of its {_gb(size_before)} is free "
+        f"space. The filter keeps answering meanwhile.")
+    started = time.time()
+    try:
+        _copy_into(path, target)
+    except Exception as err:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            _remove_quietly(target + suffix)
+        if "interrupted" in str(err).lower():
+            _next_compact_at = time.time() + COMPACT_NO_DISK_RETRY_SECONDS
+            _record("disk_ran_out", floor=COMPACT_DISK_FLOOR_BYTES)
+            log(f"[LIST-INDEX] Stopped shrinking the search index: its disk "
+                f"was down to {_gb(COMPACT_DISK_FLOOR_BYTES)} free. The index "
+                f"is as it was; tried again in a day.")
+            return 0
+        raise
+
+    with _conn_lock:
+        if _writes != writes_before or _index_path() != path:
+            _remove_quietly(target)
+            _record("written_meanwhile")
+            log("[LIST-INDEX] A list was indexed while the search index was "
+                "being shrunk, so the new file was dropped; it is tried again "
+                "later.")
+            return 0
+        # Both connections closed, the reader after its query in flight.
+        # The last close checkpoints the WAL into the old file and deletes
+        # it and the -shm - every write it held is in the copy, since
+        # nothing was written since the copy's snapshot.
+        _close_locked()
+        if any(os.path.exists(path + s) for s in ("-wal", "-shm")):
+            # Something else still has the file open (another process),
+            # and a WAL left beside the copy would be replayed into it.
+            _remove_quietly(target)
+            _connect()
+            _record("open_elsewhere")
+            log("[LIST-INDEX] The search index is still open elsewhere, so "
+                "the shrunk file was not put in its place; it is tried "
+                "again later.")
+            return 0
+        try:
+            os.replace(target, path)
+        except OSError:
+            _remove_quietly(target)
+            _connect()
+            raise
+        _connect()
+
+    size_after = os.path.getsize(path)
+    _next_compact_at = time.time() + COMPACT_RETRY_SECONDS
+    _record("shrunk", before=size_before, after=size_after,
+            seconds=round(time.time() - started))
+    log(f"[LIST-INDEX] Shrank the search index from {_gb(size_before)} to "
+        f"{_gb(size_after)} in {time.time() - started:.0f} s.")
+    return max(0, size_before - size_after)
 
 
 def indexed_bots():
@@ -1376,6 +1778,12 @@ def backfill_in_background(held, log=print):
                 f"next fetch.")
         finally:
             done.set()
+        # The first look at a file grown before compaction existed, and at
+        # whatever a long run before this start left free.
+        try:
+            compact_if_due()
+        except Exception:
+            pass
 
     thread = threading.Thread(target=run, name="list-index-backfill", daemon=True)
     thread.start()
@@ -1384,6 +1792,11 @@ def backfill_in_background(held, log=print):
 
 def reset_for_tests():
     """Close the connection and forget the path. Tests only."""
-    global _rebuild_pending
+    global _rebuild_pending, _last_shrink
+    _last_shrink = None
+    # A compaction a test started must not outlive the test's folder.
+    thread = _compact_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=60)
     close()
     _rebuild_pending = False

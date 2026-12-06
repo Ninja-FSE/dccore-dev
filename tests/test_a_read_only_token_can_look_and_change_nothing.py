@@ -215,7 +215,7 @@ class WhatAReadOnlySessionMayRun(ReadOnlyCase):
         self.assertEqual(adminchat.READ_ONLY_COMMANDS, {
             "status", "queue", "slots", "packing", "library", "bans", "uptime", "version",
             "lists", "dlqueue", "downloads", "hello", "consolecaps", "help", "quit"})
-        self.assertEqual(adminchat.READ_ONLY_REPORTS, {"consolefeed", "checkupdates"})
+        self.assertEqual(adminchat.READ_ONLY_REPORTS, {"consolefeed", "checkupdates", "searchindex"})
         self.assertLessEqual(adminchat.READ_ONLY_COMMANDS | adminchat.READ_ONLY_REPORTS,
                              set(adminchat.COMMANDS))
 
@@ -246,8 +246,9 @@ class WhatAReadOnlySessionMayRun(ReadOnlyCase):
             self.run_command(s, name)
             self.run_command(s, name + "  ")
             self.run_command(s, name + " off")
-        self.assertEqual(ran, ["checkupdates", "checkupdates", "consolefeed", "consolefeed"])
-        self.assertEqual(sum(SENTENCE in line for line in s._outbox), 2)
+        self.assertEqual(ran, ["checkupdates", "checkupdates", "consolefeed", "consolefeed",
+                               "searchindex", "searchindex"])
+        self.assertEqual(sum(SENTENCE in line for line in s._outbox), 3)
 
     def test_it_may_unpair_its_own_token_only(self):
         s = self.read_only_session()

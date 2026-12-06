@@ -500,6 +500,16 @@ def startup(setup_page=None):
             print(f"[STARTUP] Could not check the search index ({err}); the "
                   f"dashboard's cross-list filter may be incomplete until the "
                   f"next fetch.")
+    else:
+        # Nothing to index - but the index may still hold the pages of every
+        # list since forgotten, and the backfill finishing is what looks at
+        # that (list_index.compact_if_due()). With nothing held it finishes
+        # at once, on its own thread like any other.
+        try:
+            import list_index
+            list_index.backfill_in_background({})
+        except Exception as err:
+            print(f"[STARTUP] Could not check the search index ({err}).")
 
     # Finished cross-bot fetches (complete or failed), same restart-survival
     # reasoning as fetched_bot_lists just above: the actual files under

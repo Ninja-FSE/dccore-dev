@@ -613,6 +613,21 @@
       </div>
       <div class="tool-card">
         <div class="tool-head">
+          <h2 class="tool-name" data-i18n="tools.searchIndex">Shrink the search index</h2>
+          <button type="button" class="btn btn-accent" id="search-index-run-btn" data-i18n="tools.searchIndexButton">Shrink</button>
+        </div>
+        <p class="tool-what" data-i18n="tools.searchIndexWhat">
+          The List Browser's filter searches every held list through one file,
+          the search index. Forgetting or refetching lists leaves free space
+          behind in it, and the file does not get smaller by itself. The bot
+          shrinks it on its own once a quarter of it is free; this does it now.
+          It is built again in the background, and the filter keeps working.
+        </p>
+        <p class="tool-status" id="search-index-size"></p>
+        <p class="tool-status" id="search-index-status"></p>
+      </div>
+      <div class="tool-card">
+        <div class="tool-head">
           <h2 class="tool-name" data-i18n="tools.stopBot">Stop the bot</h2>
           <button type="button" class="btn" id="stop-bot-run-btn" data-i18n="tools.stopBotButton">Stop</button>
         </div>
