@@ -368,6 +368,12 @@ list_index_backfill_done.set()
 # this; read without it.
 list_index_backfills_lock = threading.Lock()
 
+# Held by list_index.compact() for as long as it copies and swaps the index,
+# so two compactions never run at once. Taken without blocking: a write that
+# finds one running simply leaves it to finish. Never held while waiting for
+# list_index_lock's holder to do anything but its own short work.
+list_index_compact_lock = threading.Lock()
+
 # transfer_log.py's database (#1068). One writer at a time, so two transfers
 # ending together never meet a locked file; here, not in that module, for the
 # reason every other lock in this file is.

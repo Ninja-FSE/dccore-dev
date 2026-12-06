@@ -91,6 +91,7 @@ function harness(code) {
     loadFilelists: count("loadFilelists"), loadSettings: count("settings"),
     loadStats: count("stats"), loadLive: count("live"), loadQueue: count("loadQueue"),
     loadRecord: count("record"), loadUpdateListSchedule: count("tools"),
+    loadSearchIndex: count("searchIndex"),
     loadNotices: count("notices"), loadMessages: count("messages"),
     fetchJson: function (url) { calls["fetch " + url] = (calls["fetch " + url] || 0) + 1;
       return { then: function () { return { catch: function () {} }; } }; },

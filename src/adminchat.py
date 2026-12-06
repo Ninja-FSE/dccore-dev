@@ -2428,6 +2428,42 @@ def _cmd_purgealllists(session, args):
     session.send(f"Forgot {count} held list(s).{note}")
 
 
+def _cmd_searchindex(session, args):
+    """`searchindex`: how big the dashboard's search index is and how much of
+    it is free space. `searchindex shrink`: shrink it now, rather than when
+    it next does so on its own (list_index.compact()).
+
+    Named for what the operator knows the file as - every log line calls it
+    "the search index", the one behind the List Browser's filter - and for
+    what the action does for them: the file gets smaller. Not "compact" or
+    "vacuum", which are SQLite's words for its means; not "rebuild", which
+    this console already uses for the MasterList (`update`).
+
+    No "confirm": it loses nothing - the filter answers throughout, and a
+    list indexed meanwhile drops the new file, not the list. Both run off
+    the session's thread: the report opens the index, and shrinking a large
+    one takes minutes. The answer is what happened, from the same lines the
+    automatic shrink logs."""
+    word = args.strip().lower()
+    if word not in ("", "shrink"):
+        session.send("Usage: searchindex [shrink]")
+        return
+    import list_index
+    if not word:
+        _run_detached(session, "searchindex", lambda: session.send(list_index.space_report()))
+        return
+
+    def say(line):
+        print(line)
+        session.send(line.replace("[LIST-INDEX] ", "", 1))
+
+    def shrink():
+        if not list_index.compact(log=say, force=True):
+            session.send("The search index was not shrunk; the line above says why.")
+
+    _run_detached(session, "searchindex", shrink)
+
+
 def _cmd_downloads(session, args):
     """`downloads on [rows]` / `downloads off`: what dccore.mrc's
     @DCCore-Downloads window says when it opens and closes (#1022). `rows` is
@@ -2976,6 +3012,7 @@ COMMANDS = {
     "lists":      (_cmd_lists,      "held bot lists, and which have changed", "lists"),
     "fetch":      (_cmd_fetch,      "ask the bots whose lists changed",  "fetch [bot]"),
     "purgealllists": (_cmd_purgealllists, "forget every held bot list (rebuilds on its own)", "purgealllists confirm"),
+    "searchindex": (_cmd_searchindex, "the List Browser's search index: its size, or shrink it now", "searchindex [shrink]"),
     "downloads":  (_cmd_downloads,  "the Downloads window opening or closing", "downloads on [rows]|off"),
     "dlcancel":   (_cmd_dlcancel,   "cancel downloads that have not started", "dlcancel <id>... | all"),
     "dlqueue":    (_cmd_dlqueue,    "requests waiting to start, with their ids", "dlqueue"),
@@ -3012,7 +3049,7 @@ READ_ONLY_COMMANDS = frozenset({
     "status", "queue", "slots", "packing", "library", "bans", "uptime", "version",
     "lists", "dlqueue", "downloads", "hello", "consolecaps", "help", "quit",
 })
-READ_ONLY_REPORTS = frozenset({"consolefeed", "checkupdates"})
+READ_ONLY_REPORTS = frozenset({"consolefeed", "checkupdates", "searchindex"})
 
 
 def _refused_read_only(session, command, args):

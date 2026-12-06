@@ -1141,6 +1141,21 @@ if HAVE_FLASK:
             status, result = start_audio_info_reading()
             return jsonify(result), status
 
+        # The search index card: its size and free space, and a shrink on
+        # request (list_index.compact()). Shrinking runs on its own thread;
+        # the page polls the GET until `shrinking` is false and shows `last`.
+        @app.route("/api/tools/search-index")
+        def api_tools_search_index():
+            import list_index
+            return jsonify(list_index.space_figures())
+
+        @app.route("/api/tools/search-index/shrink", methods=["POST"])
+        def api_tools_search_index_shrink():
+            import list_index
+            if not list_index.shrink_in_background():
+                return jsonify({"started": False, "error": "already shrinking"}), 409
+            return jsonify({"started": True}), 202
+
         # #572: what the version check last found, and a check on request.
         @app.route("/api/version-check")
         def api_version_check():
